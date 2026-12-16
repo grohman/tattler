@@ -35,6 +35,31 @@ Use `transports: ['websocket']` on every Socket.IO client, including 2.5. HTTP l
 
 Keep the HTTP and WebSocket endpoints on the same generation of Tattler. The previous version stored subscription grants under different Redis keys.
 
+### Traffic logs
+
+Each worker writes one JSON line per event to stdout. Set `TATTLER_METRICS_ENV` to a label shared by a deployment (for example `us` or `eu`). It defaults to `NODE_ENV` or `default`. Set `TATTLER_METRICS=off` to disable traffic logging and connection sampling.
+
+| Type | When logged | Extra fields |
+| --- | --- | --- |
+| `connection.open` | Each authenticated Socket.IO connection, including reconnects | `EngineIO` (3 for legacy clients, 4 for current clients) |
+| `connection.close` | Each observed disconnect | |
+| `message.in` | Once per validated publication, before calling Socket.IO | `PayloadBytes` |
+| `message.out` | Once per recipient socket on its own worker, including broadcasts from Redis | `PayloadBytes` |
+| `connections.active` | At each UTC minute boundary, including idle minutes | `Worker` (hostname and PID), `Count` (local sockets in the default namespace) |
+
+`Timestamp` uses UTC in `YYYY-MM-DD HH:mm:ss` format, for example `2026-12-16 15:24:03`. `PayloadBytes` measures the UTF-8 serialization of the JSON `bag`, excluding framing, compression and the HTTP envelope. Outgoing records represent send attempts. Browser receipt would require an acknowledgement. Room notices and protocol traffic are excluded. Records omit payload contents, rooms, tokens and client identifiers.
+
+After forwarding these logs to CloudWatch Logs, use Logs Insights to sum the worker samples for each minute. Shorter peaks can fall between samples.
+
+```text
+filter Type = "connections.active"
+| fields substr(Timestamp, 0, 16) as minute
+| stats sum(Count) as activeSockets by Environment, minute
+| sort minute asc
+```
+
+For a daily [Pusher Channels](https://pusher.com/channels/pricing/) estimate, count both `message.in` and `message.out` records, assuming one API publication per input and one delivery per socket send.
+
 ### Client rollout
 
 Upgrade Tattler before switching web clients to Socket.IO 4. Keep `allowEIO3: true` and the existing endpoint while installed Board Mobile versions still use Socket.IO 2.5. Legacy clients subscribe without a callback. New clients wait for the acknowledgement. Run `npm test` to check that both receive the same event from a second server.

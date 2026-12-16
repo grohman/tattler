@@ -10,6 +10,12 @@ const {setTimeout: delay} = require('node:timers/promises');
 const {join} = require('node:path');
 const io2 = require('socket.io-client-v2');
 const {io: io4} = require('socket.io-client');
+const {Server} = require('socket.io');
+const {createAdapter} = require('@socket.io/redis-adapter');
+const {createClient} = require('@redis/client');
+const createTattler = require('../lib/tattler/modules/tattler');
+const {createMetrics} = require('../lib/tattler/metrics');
+const withMetrics = require('../lib/tattler/with-metrics');
 
 const host = '127.0.0.1';
 const secret = randomBytes(32).toString('hex');
@@ -221,6 +227,57 @@ test('delivers the same room event to legacy mobile and current web clients conc
 	await post(b, 'emit', {room, bag});
 	assert.deepEqual(await onMobile, [bag]);
 	assert.deepEqual(await onWeb, [bag]);
+});
+
+test('logs each publication at the source and each send on the recipient worker', {timeout: 8000}, async t =>
+{
+	const lines = [];
+	const metrics = createMetrics('test', {write: line => lines.push(line)});
+	const pub = createClient({socket: {host, port: redisPort}});
+	const sub = pub.duplicate();
+	const http = require('node:http').createServer();
+	const io = new Server(http, {allowEIO3: true, transports: ['websocket']});
+	t.after(async () =>
+	{
+		await io.close();
+		await Promise.all([sub.close(), pub.close()]);
+	});
+	await Promise.all([pub.connect(), sub.connect()]);
+	io.adapter(createAdapter(pub, sub));
+	const worker = withMetrics(createTattler(io, pub), io, metrics);
+	http.listen(0, host);
+	await once(http, 'listening');
+	const url = 'http://' + host + ':' + http.address().port;
+	const clients = await Promise.all([connect(t, io2, url), connect(t, io4, url)]);
+	for (const socket of clients) {
+		await register(socket.id, [room]);
+		assert.equal((await action(socket, 'subscribe', room)).error, false);
+	}
+
+	const bag = {handler: 'console.log', message: 'private data'};
+	worker.emit(root, 'empty', 'notice', bag);
+	const local = clients.map(socket => once(socket, 'notice'));
+	worker.emit(root, room, 'notice', bag);
+	await Promise.all(local);
+	const remote = clients.map(socket => once(socket, 'defaultEvent'));
+	await post(b, 'emit', {room, bag});
+	await Promise.all(remote);
+	const closed = [...io.of('/').sockets.values()].map(socket => once(socket, 'disconnect'));
+	clients.forEach(socket => socket.disconnect());
+	await Promise.all(closed);
+
+	const bytes = Buffer.byteLength(JSON.stringify(bag));
+	const events = lines.map(JSON.parse).filter(row => row.Type !== 'connections.active');
+	assert.deepEqual(events.map(row => row.Type), [
+		'connection.open', 'connection.open', 'message.in', 'message.in',
+		'message.out', 'message.out', 'message.out', 'message.out',
+		'connection.close', 'connection.close'
+	]);
+	assert.deepEqual(events.slice(0, 2).map(row => row.EngineIO).sort(), [3, 4]);
+	for (const event of events.filter(row => row.Type.startsWith('message.'))) {
+		assert.equal(event.PayloadBytes, bytes);
+	}
+	assert.ok(!lines.join('').includes('private data'));
 });
 
 test('orders room operations and stops delivery after unsubscribe', {timeout: 6000}, async t =>
