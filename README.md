@@ -4,13 +4,16 @@ Tattler delivers events from the PHP API to [Socket.IO](https://socket.io/) clie
 
 ### Local development
 
-Use Node.js 24 and put `redis-server` on your PATH. The tests start two clusters and a temporary Redis instance on loopback with persistence disabled.
+Use Node.js 24.24.0 and put `redis-server` on your PATH. The tests start two clusters and a temporary Redis instance on loopback with persistence disabled.
 
 ```sh
+nvm install
 nvm use
 npm ci
 npm test
 ```
+
+The systemd unit starts `/usr/bin/node` directly. Check its version separately from the one selected by nvm.
 
 To run the server, configure `app.port`, `redis.host`, `redis.port` and `jwt.token` in an ignored `config/local.json` or via `NODE_CONFIG`. Set `app.host` to `127.0.0.1` for local development. Start with `node server.js`. Set `NODE_CLUSTERED=1` for multiple workers. The worker count defaults to the available parallelism and can be overridden with `app.workers`.
 
