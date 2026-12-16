@@ -19,6 +19,35 @@ To run the server, configure `app.port`, `redis.host`, `redis.port` and `jwt.tok
 
 Use `npm ci --omit=dev` for a server-only installation and `npm audit --omit=dev` to check it. The full test install includes the original Socket.IO 2.5 client for Board Mobile compatibility. Its legacy `parseuri` dependency is only used with local test URLs.
 
+### Local Docker
+
+From the repository root, start Tattler and an isolated, disposable Redis instance with Docker Compose.
+
+```sh
+docker compose up -d --build --wait
+curl -fsS http://127.0.0.1:58008/ready
+docker compose logs -f tattler
+```
+
+Use `docker compose down` to stop both services. Tattler binds to the host loopback interface on port 58008. Stop any standalone Tattler using this port first. Redis has no published host port.
+
+For local PHP set `apiAddress = http://127.0.0.1:58008` and `wsAddress = ws://127.0.0.1:58008`. Compose mounts `config/default.json` read-only to supply the development JWT key. The PHP secret must match. Keep this key local. If the browser or the application's security policy requires WSS, point a TLS reverse proxy at the same loopback port.
+
+Run the full suite in a separate container. The test target includes Redis and the legacy and current Socket.IO clients.
+
+```sh
+docker build --target test -t tattler:test .
+docker run --rm --init --network none tattler:test
+```
+
+### Runtime image
+
+```sh
+docker build --platform linux/arm64 -t tattler:local .
+```
+
+The default target runs `node server.js` as the unprivileged `node` user, with one worker by default. It listens on port 58008 and checks `/ready`. Supply `redis.host` and `jwt.token` at runtime through `NODE_CONFIG`. The Redis port defaults to 6379. The image contains only `docker/production.json` as its configuration. Use runtime secret injection for the JWT key and keep it out of build arguments and image layers.
+
 ### Clustering
 
 Workers share one HTTP port. Node.js distributes new TCP connections with `cluster.SCHED_RR` regardless of the source IP. Each open WebSocket stays on its worker. A burst of new connections can produce unequal counts while workers are busy.

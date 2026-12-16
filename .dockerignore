@@ -1,0 +1,8 @@
+**
+!package.json
+!package-lock.json
+!server.js
+!lib/**/*.js
+!test/*.test.js
+!test/support/cluster-probe.js
+!docker/production.json
