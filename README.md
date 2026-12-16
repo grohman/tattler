@@ -1,12 +1,31 @@
 ## Tattler
 
-This code built on top of [socket.io](https://socket.io/)
+Tattler delivers events from the PHP API to [Socket.IO](https://socket.io/) clients through Redis.
 
+### Local development
 
-```bash
-$ git clone https://github.com/grohman/tattler && cd tattler
-$ ./setup.sh
-$ ./bin/start.sh
-$ cp tattler.nginx.txt /etc/nginx/sites-enabled/tattler.app
-$ /etc/init.d/nginx restart
+Use Node.js 24 and put `redis-server` on your PATH. The tests start two clusters and a temporary Redis instance on loopback with persistence disabled.
+
+```sh
+nvm use
+npm ci
+npm test
 ```
+
+To run the server, configure `app.port`, `redis.host`, `redis.port` and `jwt.token` in an ignored `config/local.json` or via `NODE_CONFIG`. Set `app.host` to `127.0.0.1` for local development. Start with `node server.js`. Set `NODE_CLUSTERED=1` for multiple workers. The worker count defaults to the available parallelism and can be overridden with `app.workers`.
+
+Use `npm ci --omit=dev` for a server-only installation and `npm audit --omit=dev` to check it. The full test install includes the original Socket.IO 2.5 client for Board Mobile compatibility. Its legacy `parseuri` dependency is only used with local test URLs.
+
+### Delivery
+
+- `GET /` checks HTTP liveness. Use `GET /ready` for routing. It returns 503 until Redis and the Socket.IO adapter are ready and during Redis disconnections.
+- Send both POST requests as `application/json` with the shared `secret` in the body.
+- `POST /tattler/rooms` stores the complete list of allowed rooms for a socket in one Redis key with a 30-second TTL. This limits the time to subscribe. Existing subscriptions last until unsubscribe or disconnect.
+- Socket.IO 2.5 and 4.8 clients can connect with an HS256 JWT in the `token` query parameter or a Bearer token in the `Authorization` header. Prefer `socket.id` when registering. The Engine.IO ID remains supported for existing clients. Wait for the optional `subscribe` acknowledgement with `error: false` before assuming membership.
+- `POST /tattler/emit` sends to the room through the Redis adapter even when there are no local subscribers. HTTP 200 means the event was submitted to Socket.IO. It does not confirm receipt by a browser.
+
+Keep the HTTP and WebSocket endpoints on the same generation of Tattler. The previous version stored subscription grants under different Redis keys.
+
+### Client rollout
+
+Upgrade Tattler before switching web clients to Socket.IO 4. Keep `allowEIO3: true` and the existing endpoint while installed Board Mobile versions still use Socket.IO 2.5. Legacy clients subscribe without a callback. New clients wait for the acknowledgement. Run `npm test` to check that both receive the same event from a second server.

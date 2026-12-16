@@ -1,8 +1,9 @@
-var cluster = require('cluster');
-require('app-module-path').addPath(__dirname + '/lib');
+'use strict';
 
-if (cluster.isMaster) {
-	require('tattler/master');
+const cluster = require('node:cluster');
+
+if (cluster.isPrimary) {
+	require('./lib/tattler/master');
 } else {
-	require('tattler/instance');
+	require('./lib/tattler/instance');
 }

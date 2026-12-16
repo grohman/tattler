@@ -1,0 +1,286 @@
+'use strict';
+
+const {test, before, after} = require('node:test');
+const assert = require('node:assert/strict');
+const {once} = require('node:events');
+const {randomBytes, createHmac} = require('node:crypto');
+const {spawn} = require('node:child_process');
+const {createServer} = require('node:net');
+const {setTimeout: delay} = require('node:timers/promises');
+const {join} = require('node:path');
+const io2 = require('socket.io-client-v2');
+const {io: io4} = require('socket.io-client');
+
+const host = '127.0.0.1';
+const secret = randomBytes(32).toString('hex');
+const root = 'app';
+const room = 'Engagement:a1';
+const children = [];
+let a, b, redis, redisPort;
+
+function token(key = secret, ttl = 60)
+{
+	const encode = data => Buffer.from(JSON.stringify(data)).toString('base64url');
+	const body = encode({alg: 'HS256', typ: 'JWT'}) + '.' + encode({exp: Math.floor(Date.now() / 1000) + ttl});
+	return body + '.' + createHmac('sha256', key).update(body).digest('base64url');
+}
+
+async function freePort()
+{
+	const server = createServer().listen(0, host);
+	await once(server, 'listening');
+	const {port} = server.address();
+	server.close();
+	await once(server, 'close');
+	return port;
+}
+
+async function start(command, args, env)
+{
+	const child = spawn(command, args, {env, stdio: ['ignore', 'ignore', 'inherit']});
+	await once(child, 'spawn');
+	children.push(child);
+	return child;
+}
+
+async function stop(child)
+{
+	if (child.exitCode === null && child.signalCode === null) {
+		const stopped = once(child, 'exit');
+		child.kill();
+		await stopped;
+	}
+}
+
+function startRedis()
+{
+	return start('redis-server', ['--bind', host, '--port', String(redisPort), '--save', '', '--appendonly', 'no']);
+}
+
+async function startTattler(redisPort)
+{
+	const port = await freePort();
+	const config = {app: {host, port, workers: 2}, redis: {host, port: redisPort}, jwt: {token: secret}};
+	await start(process.execPath, [join(__dirname, '..', 'server.js')], {
+		NODE_CONFIG_DIR: __dirname,
+		NODE_CONFIG: JSON.stringify(config),
+		NODE_CLUSTERED: '1',
+		SUPPRESS_NO_CONFIG_WARNING: 'true'
+	});
+	const url = 'http://' + host + ':' + port;
+	await waitForStatus(url, 200);
+	return url;
+}
+
+async function waitForStatus(url, status)
+{
+	for (let attempt = 0; attempt < 100; attempt++) {
+		const response = await fetch(url + '/ready', {signal: AbortSignal.timeout(1000)}).catch(() => null);
+		if (response?.status === status) {
+			return;
+		}
+		await delay(50);
+	}
+	throw new Error('Readiness never returned ' + status);
+}
+
+before(async () =>
+{
+	redisPort = await freePort();
+	redis = await startRedis();
+	a = await startTattler(redisPort);
+	b = await startTattler(redisPort);
+});
+
+after(async () =>
+{
+	for (const child of children) {
+		if (child !== redis) {
+			await stop(child);
+		}
+	}
+	if (redis) {
+		await stop(redis);
+	}
+});
+
+async function post(server, route, data, status = 200)
+{
+	const response = await fetch(server + '/tattler/' + route, {
+		method: 'POST',
+		headers: {'Content-Type': 'application/json'},
+		body: JSON.stringify({secret, root, ...data}),
+		signal: AbortSignal.timeout(2500)
+	});
+	assert.equal(response.status, status);
+	return response.json();
+}
+
+function register(socketId, rooms, sessionId = 'user')
+{
+	return post(b, 'rooms', {client: {socketId, sessionId}, rooms});
+}
+
+async function connect(t, client)
+{
+	const socket = client(a, {transports: ['websocket'], query: {token: token()}, reconnection: false, forceNew: true});
+	t.after(() => socket.disconnect());
+	await once(socket, 'connect', {signal: AbortSignal.timeout(3000)});
+	return socket;
+}
+
+function action(socket, name, room)
+{
+	return new Promise(resolve => socket.emit(name, room, resolve));
+}
+
+for (const [version, client, useEngineId] of [['2.5', io2, true], ['4.8', io4, true], ['4.8', io4, false]]) {
+	const idType = useEngineId ? 'Engine.IO' : 'Socket.IO';
+	test('delivers across processes for client ' + version + ' using the ' + idType + ' ID', {timeout: 8000}, async t =>
+	{
+		const socket = await connect(t, client);
+		const id = useEngineId ? socket.io.engine.id : socket.id;
+		assert.deepEqual(await register(id, room + ',,other'), {rooms: [room, 'other']});
+		assert.deepEqual(await action(socket, 'subscribe', room), {room, error: false});
+
+		const messages = [];
+		socket.on('defaultEvent', bag => messages.push(bag.id));
+		for (const [server, id] of [[b, 'remote'], [a, 'local']]) {
+			const bag = {id, handler: 'onStatusChange', namespace: 'engagement', payload: {data: id}};
+			const received = once(socket, 'defaultEvent');
+			assert.deepEqual(await post(server, 'emit', {room, bag}), {status: 200, msg: {status: 'ok'}});
+			assert.deepEqual(await received, [bag]);
+		}
+		assert.deepEqual(messages, ['remote', 'local']);
+	});
+}
+
+test('delivers the same room event to legacy mobile and current web clients concurrently', {timeout: 8000}, async t =>
+{
+	const [mobile, web] = await Promise.all([connect(t, io2), connect(t, io4)]);
+	await Promise.all([register(mobile.io.engine.id, [room]), register(web.id, [room])]);
+
+	const joined = once(mobile, 'defaultEvent');
+	mobile.emit('subscribe', room);
+	const ack = await web.timeout(5000).emitWithAck('subscribe', room);
+	assert.deepEqual(ack, {room, error: false});
+	assert.equal((await joined)[0].message, 'joined room ' + room);
+
+	const onMobile = once(mobile, 'defaultEvent');
+	const onWeb = once(web, 'defaultEvent');
+	const bag = {id: 'shared', handler: 'updated', payload: {id: 'one'}};
+	await post(b, 'emit', {room, bag});
+	assert.deepEqual(await onMobile, [bag]);
+	assert.deepEqual(await onWeb, [bag]);
+});
+
+test('orders room operations and stops delivery after unsubscribe', {timeout: 6000}, async t =>
+{
+	const socket = await connect(t, io4);
+	await register(socket.id, [room, 'other']);
+	const listing = once(socket, 'roomsListing');
+	socket.emit('subscribe', room);
+	socket.emit('subscribe', room);
+	socket.emit('subscribe', 'other');
+	socket.emit('getRooms');
+	assert.deepEqual(await listing, [{rooms: [room, 'other']}]);
+
+	const left = once(socket, 'unsubscribe');
+	socket.emit('unsubscribe', room);
+	assert.equal((await left)[0].error, false);
+	assert.equal((await action(socket, 'unsubscribe', room)).error, true);
+	const updated = once(socket, 'roomsListing');
+	socket.emit('getRooms');
+	assert.deepEqual(await updated, [{rooms: ['other']}]);
+
+	const received = once(socket, 'notice');
+	for (const target of [room, 'other']) {
+		await post(b, 'emit', {room: target, event: 'notice', bag: {handler: 'update', room: target}});
+	}
+	assert.equal((await received)[0].room, 'other');
+});
+
+test('binds grants to a socket and replaces them on the next sync', {timeout: 6000}, async t =>
+{
+	const first = await connect(t, io4);
+	const second = await connect(t, io4);
+	await register(first.id, [room]);
+	await register(second.id, ['other']);
+	assert.equal((await action(second, 'subscribe', room)).error, true);
+	assert.equal((await action(first, 'subscribe', 'other')).error, true);
+	await register(first.id, ['other']);
+	assert.equal((await action(first, 'subscribe', room)).error, true);
+	assert.equal((await action(first, 'subscribe', 'other')).error, false);
+});
+
+test('rejects invalid requests even if there are no subscribers', async () =>
+{
+	for (const route of ['rooms', 'emit']) {
+		assert.equal((await post(a, route, {secret: 'wrong'}, 403)).status, 403);
+	}
+	const response = await fetch(a + '/tattler/emit', {signal: AbortSignal.timeout(2500)});
+	assert.equal(response.status, 403);
+	assert.equal((await response.json()).status, 403);
+	assert.equal((await post(a, 'rooms', {rooms: [room]}, 400)).status, 400);
+	for (const bag of [null, {}, 'invalid']) {
+		assert.equal((await post(a, 'emit', {room: 'empty', bag}, 400)).status, 400);
+	}
+});
+
+test('does not accept form submissions to the JSON API', async () =>
+{
+	const response = await fetch(a + '/tattler/rooms', {
+		method: 'POST',
+		body: new URLSearchParams({secret, root, rooms: room, 'client[socketId]': 'id', 'client[sessionId]': 'user'}),
+		signal: AbortSignal.timeout(2500)
+	});
+	assert.equal(response.status, 403);
+	assert.equal((await response.json()).status, 403);
+});
+
+test('accepts a WebSocket JWT in the Authorization header', {timeout: 3000}, async t =>
+{
+	const socket = io4(a, {
+		transports: ['websocket'],
+		extraHeaders: {Authorization: 'Bearer ' + token()},
+		reconnection: false
+	});
+	t.after(() => socket.disconnect());
+	await once(socket, 'connect');
+	assert.equal(socket.connected, true);
+});
+
+for (const [reason, query] of [
+	['missing', {}],
+	['malformed', {token: 'invalid'}],
+	['expired', {token: token(secret, -60)}],
+	['incorrectly signed', {token: token('wrong')}]
+]) {
+	test('rejects WebSocket connections with ' + reason + ' JWTs', {timeout: 3000}, async t =>
+	{
+		const socket = io4(a, {transports: ['websocket'], query, reconnection: false});
+		t.after(() => socket.disconnect());
+		const [error] = await once(socket, 'connect_error');
+		assert.equal(error.message, 'Unauthorized');
+		assert.equal(socket.connected, false);
+	});
+}
+
+test('stops accepting messages during a Redis outage and resumes delivery after reconnect', {timeout: 12000}, async t =>
+{
+	const socket = await connect(t, io4);
+	await register(socket.id, [room]);
+	assert.equal((await action(socket, 'subscribe', room)).error, false);
+	const bag = {handler: 'onStatusChange', id: 'recovered'};
+
+	await stop(redis);
+	await waitForStatus(b, 503);
+	assert.equal((await post(b, 'emit', {room, bag}, 503)).status, 503);
+	assert.equal((await post(b, 'rooms', {rooms: [room]}, 503)).status, 503);
+
+	redis = await startRedis();
+	await Promise.all([waitForStatus(a, 200), waitForStatus(b, 200)]);
+	const received = once(socket, 'defaultEvent');
+	await post(b, 'emit', {room, bag});
+	assert.deepEqual(await received, [bag]);
+});
