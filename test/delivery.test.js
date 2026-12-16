@@ -2,9 +2,9 @@
 
 const {test, before, after} = require('node:test');
 const assert = require('node:assert/strict');
-const {once} = require('node:events');
+const {on, once} = require('node:events');
 const {randomBytes, createHmac} = require('node:crypto');
-const {spawn} = require('node:child_process');
+const {fork, spawn} = require('node:child_process');
 const {createServer} = require('node:net');
 const {setTimeout: delay} = require('node:timers/promises');
 const {join} = require('node:path');
@@ -57,16 +57,21 @@ function startRedis()
 	return start('redis-server', ['--bind', host, '--port', String(redisPort), '--save', '', '--appendonly', 'no']);
 }
 
-async function startTattler(redisPort)
+function clusterEnv(port, redisPort)
 {
-	const port = await freePort();
 	const config = {app: {host, port, workers: 2}, redis: {host, port: redisPort}, jwt: {token: secret}};
-	await start(process.execPath, [join(__dirname, '..', 'server.js')], {
+	return {
 		NODE_CONFIG_DIR: __dirname,
 		NODE_CONFIG: JSON.stringify(config),
 		NODE_CLUSTERED: '1',
 		SUPPRESS_NO_CONFIG_WARNING: 'true'
-	});
+	};
+}
+
+async function startTattler(redisPort)
+{
+	const port = await freePort();
+	await start(process.execPath, [join(__dirname, '..', 'server.js')], clusterEnv(port, redisPort));
 	const url = 'http://' + host + ':' + port;
 	await waitForStatus(url, 200);
 	return url;
@@ -121,9 +126,9 @@ function register(socketId, rooms, sessionId = 'user')
 	return post(b, 'rooms', {client: {socketId, sessionId}, rooms});
 }
 
-async function connect(t, client)
+async function connect(t, client, url = a)
 {
-	const socket = client(a, {transports: ['websocket'], query: {token: token()}, reconnection: false, forceNew: true});
+	const socket = client(url, {transports: ['websocket'], query: {token: token()}, reconnection: false, forceNew: true});
 	t.after(() => socket.disconnect());
 	await once(socket, 'connect', {signal: AbortSignal.timeout(3000)});
 	return socket;
@@ -133,6 +138,50 @@ function action(socket, name, room)
 {
 	return new Promise(resolve => socket.emit(name, room, resolve));
 }
+
+test('splits same-IP WebSockets across workers and replaces a failed worker', {timeout: 10000}, async t =>
+{
+	const port = await freePort();
+	const url = 'http://' + host + ':' + port;
+	const primary = fork(join(__dirname, 'support', 'cluster-probe.js'), {env: clusterEnv(port, redisPort)});
+	t.after(() => stop(primary));
+	const listening = on(primary, 'message', {signal: t.signal});
+	async function nextWorker()
+	{
+		const {value: [id]} = await listening.next();
+		return id;
+	}
+
+	const first = await nextWorker();
+	const second = await nextWorker();
+	assert.notEqual(first, second);
+
+	// Only sequential connections on this port, so both workers are idle at each handoff.
+	const sockets = [];
+	for (let i = 0; i < 8; i++) {
+		sockets.push(await connect(t, io4, url));
+	}
+	primary.send(first);
+	const replacement = await nextWorker();
+	assert.ok(replacement !== first && replacement !== second);
+	const survivors = sockets.filter(socket => socket.connected);
+	assert.equal(survivors.length, 4);
+	t.diagnostic('After one of two workers exited: ' + survivors.length + '/' + sockets.length + ' connections stayed up');
+
+	const fresh = await connect(t, io4, url);
+	const legacy = await connect(t, io2, url);
+	for (const socket of [...survivors, fresh, legacy]) {
+		const listing = once(socket, 'roomsListing');
+		socket.emit('getRooms');
+		assert.deepEqual(await listing, [{rooms: []}]);
+	}
+});
+
+test('rejects HTTP polling on the shared worker port', async () =>
+{
+	const response = await fetch(a + '/socket.io/?EIO=4&transport=polling', {signal: AbortSignal.timeout(2500)});
+	assert.equal(response.status, 400);
+});
 
 for (const [version, client, useEngineId] of [['2.5', io2, true], ['4.8', io4, true], ['4.8', io4, false]]) {
 	const idType = useEngineId ? 'Engine.IO' : 'Socket.IO';

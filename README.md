@@ -19,9 +19,15 @@ To run the server, configure `app.port`, `redis.host`, `redis.port` and `jwt.tok
 
 Use `npm ci --omit=dev` for a server-only installation and `npm audit --omit=dev` to check it. The full test install includes the original Socket.IO 2.5 client for Board Mobile compatibility. Its legacy `parseuri` dependency is only used with local test URLs.
 
+### Clustering
+
+Workers share one HTTP port. Node.js distributes new TCP connections with `cluster.SCHED_RR` regardless of the source IP. Each open WebSocket stays on its worker. A burst of new connections can produce unequal counts while workers are busy.
+
+Use `transports: ['websocket']` on every Socket.IO client, including 2.5. HTTP long-polling is disabled because its requests can land on different workers. The PHP HTTP API continues to accept JSON. All workers and instances in one deployment need the same Redis endpoint and JWT secret.
+
 ### Delivery
 
-- `GET /` checks HTTP liveness. Use `GET /ready` for routing. It returns 503 until Redis and the Socket.IO adapter are ready and during Redis disconnections.
+- `GET /` checks HTTP liveness. Use `GET /ready` for routing. Workers start listening once Redis and the Socket.IO adapter are ready. During a Redis disconnection, `/ready` returns 503.
 - Send both POST requests as `application/json` with the shared `secret` in the body.
 - `POST /tattler/rooms` stores the complete list of allowed rooms for a socket in one Redis key with a 30-second TTL. This limits the time to subscribe. Existing subscriptions last until unsubscribe or disconnect.
 - Socket.IO 2.5 and 4.8 clients can connect with an HS256 JWT in the `token` query parameter or a Bearer token in the `Authorization` header. Prefer `socket.id` when registering. The Engine.IO ID remains supported for existing clients. Wait for the optional `subscribe` acknowledgement with `error: false` before assuming membership.
