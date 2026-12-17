@@ -86,16 +86,9 @@ Each worker writes one JSON line per event to stdout. Set `TATTLER_METRICS_ENV` 
 
 `Timestamp` uses UTC in `YYYY-MM-DD HH:mm:ss` format, for example `2026-12-16 15:24:03`. `PayloadBytes` measures the UTF-8 serialization of the JSON `bag`, excluding framing, compression and the HTTP envelope. Outgoing records represent send attempts. Browser receipt would require an acknowledgement. Room notices and protocol traffic are excluded. Records omit payload contents, rooms, tokens and client identifiers.
 
-After forwarding these logs to CloudWatch Logs, use Logs Insights to sum the worker samples for each minute. Shorter peaks can fall between samples.
+To estimate concurrent connections, sum the `Count` values from `connections.active` across workers for each UTC minute and environment. Peaks between samples can go unrecorded.
 
-```text
-filter Type = "connections.active"
-| fields substr(Timestamp, 0, 16) as minute
-| stats sum(Count) as activeSockets by Environment, minute
-| sort minute asc
-```
-
-For a daily [Pusher Channels](https://pusher.com/channels/pricing/) estimate, count both `message.in` and `message.out` records, assuming one API publication per input and one delivery per socket send.
+For daily traffic totals, count `message.in` and `message.out` separately. A single publication can trigger a send to each of several connected sockets.
 
 ### Client rollout
 
