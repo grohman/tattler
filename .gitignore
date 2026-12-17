@@ -5,7 +5,8 @@ npm-debug.log
 nbproject
 .settings
 public/bower_components
-config/runtime.json
+.env
+/config/
 
 ### Node template
 # Logs
@@ -36,8 +37,6 @@ build/Release
 # Dependency directory
 # https://docs.npmjs.com/misc/faq#should-i-check-my-node-modules-folder-into-git
 node_modules/
-
-config/local.*
 
 ### SublimeText template
 # cache files for sublime text
@@ -126,5 +125,3 @@ Icon
 Network Trash Folder
 Temporary Items
 .apdisk
-config/development*.json
-config/production*.json

@@ -5,10 +5,9 @@ services:
     read_only: true
     ports:
       - "127.0.0.1:58008:58008"
-    volumes:
-      - ./config/default.json:/app/config/default.json:ro
     environment:
-      NODE_CONFIG: '{"redis":{"host":"redis"}}'
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env or the environment}
+      REDIS_HOST: ${REDIS_HOST-redis}
       TATTLER_METRICS_ENV: local
     depends_on:
       redis:

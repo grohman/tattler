@@ -4,7 +4,7 @@ const {test, before, after} = require('node:test');
 const assert = require('node:assert/strict');
 const {on, once} = require('node:events');
 const {randomBytes, createHmac} = require('node:crypto');
-const {fork, spawn} = require('node:child_process');
+const {fork, spawn, spawnSync} = require('node:child_process');
 const {createServer} = require('node:net');
 const {setTimeout: delay} = require('node:timers/promises');
 const {join} = require('node:path');
@@ -19,6 +19,7 @@ const withMetrics = require('../lib/tattler/with-metrics');
 
 const host = '127.0.0.1';
 const secret = randomBytes(32).toString('hex');
+const previousSecret = randomBytes(32).toString('hex');
 const root = 'app';
 const room = 'Engagement:a1';
 const children = [];
@@ -63,10 +64,16 @@ function startRedis()
 	return start('redis-server', ['--bind', host, '--port', String(redisPort), '--save', '', '--appendonly', 'no']);
 }
 
-function clusterEnv(port, redisPort)
+function clusterEnv(port, redisPort, {token, jwtSecret, configHost, redisHost})
 {
-	const config = {app: {host, port, workers: 2}, redis: {host, port: redisPort}, jwt: {token: secret}};
+	const config = {
+		app: {host, port, workers: 2},
+		redis: {host: configHost, port: redisPort},
+		jwt: {token}
+	};
 	return {
+		JWT_SECRET: jwtSecret,
+		REDIS_HOST: redisHost,
 		NODE_CONFIG_DIR: __dirname,
 		NODE_CONFIG: JSON.stringify(config),
 		NODE_CLUSTERED: '1',
@@ -74,10 +81,10 @@ function clusterEnv(port, redisPort)
 	};
 }
 
-async function startTattler(redisPort)
+async function startTattler(redisPort, options)
 {
 	const port = await freePort();
-	await start(process.execPath, [join(__dirname, '..', 'server.js')], clusterEnv(port, redisPort));
+	await start(process.execPath, [join(__dirname, '..', 'server.js')], clusterEnv(port, redisPort, options));
 	const url = 'http://' + host + ':' + port;
 	await waitForStatus(url, 200);
 	return url;
@@ -99,8 +106,8 @@ before(async () =>
 {
 	redisPort = await freePort();
 	redis = await startRedis();
-	a = await startTattler(redisPort);
-	b = await startTattler(redisPort);
+	a = await startTattler(redisPort, {jwtSecret: secret, token: previousSecret, redisHost: host, configHost: '127.0.0.2'});
+	b = await startTattler(redisPort, {token: secret, configHost: host});
 });
 
 after(async () =>
@@ -145,11 +152,47 @@ function action(socket, name, room)
 	return new Promise(resolve => socket.emit(name, room, resolve));
 }
 
+function assertInvalidConfig(options, error)
+{
+	const env = clusterEnv(0, redisPort, options);
+	const result = spawnSync(process.execPath, [require.resolve('../lib/tattler/config')], {env, encoding: 'utf8'});
+	assert.equal(result.status, 1);
+	assert.match(result.stderr, error);
+	assert.ok(!result.stderr.includes(secret));
+}
+
+test('rejects a missing key or a blank JWT_SECRET even when jwt.token is configured', () =>
+{
+	for (const keys of [{}, {jwtSecret: '', token: secret}, {jwtSecret: '   ', token: secret}]) {
+		assertInvalidConfig({configHost: host, ...keys}, /requires a non-empty JWT_SECRET/);
+	}
+});
+
+test('rejects a missing Redis host or a blank REDIS_HOST even when redis.host is configured', () =>
+{
+	for (const hosts of [{}, {redisHost: '', configHost: host}, {redisHost: '   ', configHost: host}]) {
+		assertInvalidConfig({jwtSecret: secret, ...hosts}, /requires a non-empty REDIS_HOST/);
+	}
+});
+
+test('JWT_SECRET overrides jwt.token for WebSocket and HTTP authentication', {timeout: 8000}, async t =>
+{
+	await Promise.all([connect(t, io4, a), connect(t, io4, b)]);
+	await post(a, 'emit', {room, bag: {handler: 'updated'}});
+	await post(a, 'emit', {secret: previousSecret, room, bag: {handler: 'updated'}}, 403);
+
+	const socket = io4(a, {transports: ['websocket'], query: {token: token(previousSecret)}, reconnection: false});
+	t.after(() => socket.disconnect());
+	const [error] = await once(socket, 'connect_error');
+	assert.equal(error.message, 'Unauthorized');
+});
+
 test('splits same-IP WebSockets across workers and replaces a failed worker', {timeout: 10000}, async t =>
 {
 	const port = await freePort();
 	const url = 'http://' + host + ':' + port;
-	const primary = fork(join(__dirname, 'support', 'cluster-probe.js'), {env: clusterEnv(port, redisPort)});
+	const env = clusterEnv(port, redisPort, {jwtSecret: secret, redisHost: host});
+	const primary = fork(join(__dirname, 'support', 'cluster-probe.js'), {env});
 	t.after(() => stop(primary));
 	const listening = on(primary, 'message', {signal: t.signal});
 	async function nextWorker()

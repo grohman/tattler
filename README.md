@@ -4,7 +4,13 @@ Tattler delivers events from the PHP API to [Socket.IO](https://socket.io/) clie
 
 ### Local development
 
-Use Node.js 24.24.0 and put `redis-server` on your PATH. The tests start two clusters and a temporary Redis instance on loopback with persistence disabled.
+For a new checkout, copy `.env.example` to `.env` and set `JWT_SECRET` to the development key used by local PHP. Git ignores `.env` and Docker excludes it from the build context. Keep the example free of secrets.
+
+Run `npm start` to start Tattler and Redis with [Docker Compose](#local-docker). Run `npm stop` to shut down both services.
+
+### Standalone Node
+
+For development outside Docker, use Node.js 24.24.0 and put `redis-server` on your PATH. The tests start two clusters and a temporary Redis instance on loopback with persistence disabled.
 
 ```sh
 nvm install
@@ -13,25 +19,27 @@ npm ci
 npm test
 ```
 
-The systemd unit starts `/usr/bin/node` directly. Check its version separately from the one selected by nvm.
+With a local Redis server running, use `npm run dev` for automatic restarts on code changes or `node server.js` for a single run. Press Ctrl+C to stop the foreground process. Standalone Node loads the project’s `.env` unless `NODE_CONFIG_DIR` selects an external configuration directory. Existing environment variables take precedence.
 
-To run the server, configure `app.port`, `redis.host`, `redis.port` and `jwt.token` in an ignored `config/local.json` or via `NODE_CONFIG`. Set `app.host` to `127.0.0.1` for local development. Start with `node server.js`. Set `NODE_CLUSTERED=1` for multiple workers. The worker count defaults to the available parallelism and can be overridden with `app.workers`.
+For standalone Node, `NODE_CONFIG` in the example binds Tattler to `127.0.0.1:58008` and connects to Redis at `localhost:6379`. Set `NODE_CLUSTERED=1` for multiple workers. The worker count defaults to the available parallelism and can be overridden with `app.workers`.
+
+`REDIS_HOST` overrides `redis.host` and `JWT_SECRET` overrides `jwt.token`. Tattler uses the same key to verify WebSocket JWTs and authenticate HTTP requests. Setting either variable to an empty or whitespace-only value stops startup.
 
 Use `npm ci --omit=dev` for a server-only installation and `npm audit --omit=dev` to check it. The full test install includes the original Socket.IO 2.5 client for Board Mobile compatibility. Its legacy `parseuri` dependency is only used with local test URLs.
 
 ### Local Docker
 
-From the repository root, start Tattler and an isolated, disposable Redis instance with Docker Compose.
+After setting `JWT_SECRET` in `.env`, start Tattler and a disposable Redis instance from the repository root. Compose passes the key to Tattler at runtime and defaults `REDIS_HOST` to the service name `redis`. Leave `REDIS_HOST` unset to use the bundled Redis instance.
 
 ```sh
-docker compose up -d --build --wait
+npm start
 curl -fsS http://127.0.0.1:58008/ready
 docker compose logs -f tattler
 ```
 
-Use `docker compose down` to stop both services. Tattler binds to the host loopback interface on port 58008. Stop any standalone Tattler using this port first. Redis has no published host port.
+`npm start` builds the image and waits for both services to become healthy. Use `npm stop` to remove the containers and discard local Redis data. Tattler binds to the host loopback interface on port 58008. Stop any standalone Tattler using this port first. Redis has no published host port.
 
-For local PHP set `apiAddress = http://127.0.0.1:58008` and `wsAddress = ws://127.0.0.1:58008`. Compose mounts `config/default.json` read-only to supply the development JWT key. The PHP secret must match. Keep this key local. If the browser or the application's security policy requires WSS, point a TLS reverse proxy at the same loopback port.
+For local PHP set `apiAddress = http://127.0.0.1:58008` and `wsAddress = ws://127.0.0.1:58008`. If the browser or the application's security policy requires WSS, point a TLS reverse proxy at the same loopback port.
 
 Run the full suite in a separate container. The test target includes Redis and the legacy and current Socket.IO clients.
 
@@ -46,7 +54,7 @@ docker run --rm --init --network none tattler:test
 docker build --platform linux/arm64 -t tattler:local .
 ```
 
-The default target runs `node server.js` as the unprivileged `node` user, with one worker by default. It listens on port 58008 and checks `/ready`. Supply `redis.host` and `jwt.token` at runtime through `NODE_CONFIG`. The Redis port defaults to 6379. The image contains only `docker/production.json` as its configuration. Use runtime secret injection for the JWT key and keep it out of build arguments and image layers.
+The default target runs `node server.js` as the unprivileged `node` user, with one worker by default. It listens on port 58008 and checks `/ready`. Set `REDIS_HOST` and inject `JWT_SECRET` at runtime. The Redis port defaults to 6379. The image contains only `docker/production.json` as its configuration. Keep the key out of build arguments and image layers.
 
 ### Clustering
 
